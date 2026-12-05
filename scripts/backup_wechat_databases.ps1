@@ -42,6 +42,10 @@ chatlog.json. When neither is available for an encrypted BackupFiles/.../Backup.
 the script attempts to capture and cache the key while WeChat is still running.
 The key is never copied to output.
 
+.PARAMETER ExistingKeysOnly
+Use only an existing config or an explicitly supplied backup key file. Fail
+before staging if a required phone-backup key is unavailable.
+
 .PARAMETER AllowUnprotectedFileSystem
 Compatibility option, accepted but no longer required. All exFAT/FAT32
 destinations proceed without confirmation and record unavailable ACL protection
@@ -79,6 +83,8 @@ param(
     [switch]$Delta,
 
     [switch]$IncludeBackup,
+
+    [switch]$ExistingKeysOnly,
 
     [switch]$AllowUnprotectedFileSystem
 )
@@ -960,6 +966,9 @@ if (
     (Test-EncryptedPhoneBackupDatabasePresent -Accounts $ConfiguredAccounts) -and
     -not (Test-ValidCachedBackupKey -Document $ConfigDocument)
 ) {
+    if ($ExistingKeysOnly) {
+        throw "ExistingKeysOnly requires an existing phone-backup key in the config or a supplied BackupKeyFile."
+    }
     if (-not (Test-WeChatClientRunning)) {
         throw (
             "An encrypted BackupFiles/.../Backup.db needs its separate phone-backup key, but chatlog.json " +
