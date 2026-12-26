@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha1"
@@ -1831,6 +1832,52 @@ func probeAllWeChatClients() ([]runningWeChatClient, error) {
 	return probeRunningWeChatClientsWith(true)
 }
 
+// Windows console_scripts launchers stay alive while Python runs. The
+// "wechat" entry point therefore has the same case-insensitive process name
+// as the desktop client. Require both ancestry and the embedded Python entry
+// point. Other processes (including other copies of the CLI) still block.
+func isWeChatCLIParent(pid int32) bool {
+	parent := int32(os.Getpid())
+	for depth := 0; depth < 16 && parent > 0; depth++ {
+		process, err := gopsprocess.NewProcess(parent)
+		if err != nil {
+			return false
+		}
+		if parent == pid {
+			path, err := process.Exe()
+			return err == nil && isWeChatLauncher(path)
+		}
+		parent, err = process.Ppid()
+		if err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+func isWeChatLauncher(path string) bool {
+	if !strings.EqualFold(filepath.Base(path), "wechat.exe") {
+		return false
+	}
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer archive.Close()
+	script, err := archive.Open("__main__.py")
+	if err != nil {
+		return false
+	}
+	defer script.Close()
+	data, err := io.ReadAll(io.LimitReader(script, 8193))
+	if err != nil || len(data) > 8192 {
+		return false
+	}
+	lines := "\n" + strings.ReplaceAll(string(data), "\r\n", "\n") + "\n"
+	return strings.Contains(lines, "\nfrom wechat_cli.cli import main\n") &&
+		strings.Contains(lines, "\n    sys.exit(main())\n")
+}
+
 func probeRunningWeChatClientsWith(includeWeixinHelpers bool) ([]runningWeChatClient, error) {
 	processes, err := gopsprocess.Processes()
 	if err != nil {
@@ -1847,6 +1894,9 @@ func probeRunningWeChatClientsWith(includeWeixinHelpers bool) ([]runningWeChatCl
 			name = name[:len(name)-len(".exe")]
 		}
 		if !strings.EqualFold(name, "WeChat") && !strings.EqualFold(name, "Weixin") {
+			continue
+		}
+		if strings.EqualFold(name, "WeChat") && isWeChatCLIParent(process.Pid) {
 			continue
 		}
 		if strings.EqualFold(name, "Weixin") && !includeWeixinHelpers {
