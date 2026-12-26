@@ -1,10 +1,29 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestRotationBetweenStatAndOpenIsRetryable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.db-wal")
+	if err := os.WriteFile(path, []byte("initial WAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, info, err := stableFileStateOf(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hashExpectedFile(io.Discard, "wal", path, state, info, ""); !errors.Is(err, errInputChanged) {
+		t.Fatalf("lost file should trigger fresh acquisition of the pair, got %v", err)
+	}
+}
 
 func TestHashDatabaseSourceCanonicalizesEmptyWAL(t *testing.T) {
 	directory := t.TempDir()

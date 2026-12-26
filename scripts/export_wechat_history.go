@@ -2325,6 +2325,10 @@ func hashExpectedFile(destination io.Writer, label, path string, expected stable
 		return nil
 	}
 	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		// Observed by Lstat in this attempt, then removed during rotation.
+		return errInputChanged
+	}
 	if err != nil {
 		return err
 	}
@@ -2415,6 +2419,9 @@ func hashDatabaseSourceOnce(path, copyPath string) (string, error) {
 		return "", err
 	}
 	afterMain, afterMainInfo, err := stableFileStateOf(path, false)
+	if os.IsNotExist(err) {
+		return "", errInputChanged
+	}
 	if err != nil {
 		return "", err
 	}
@@ -2991,6 +2998,9 @@ func readWALIndex(path string) ([]byte, error) {
 		return nil, err
 	}
 	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, errInputChanged
+	}
 	if err != nil {
 		return nil, err
 	}
