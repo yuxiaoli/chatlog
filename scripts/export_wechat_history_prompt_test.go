@@ -3,13 +3,49 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 type confirmationInput struct{ reads int }
+
+func TestLauncherIdentificationRequiresEmbeddedCLIEntryPoint(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "WeChat.exe")
+	if err := os.WriteFile(p, []byte("not a console launcher"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if isWeChatLauncher(p) {
+		t.Fatal("process name alone is not proof of a CLI")
+	}
+	for _, name := range []string{"another_cli.cli", "wechat_cli.cli"} {
+		var buf bytes.Buffer
+		archive := zip.NewWriter(&buf)
+		f, err := archive.Create("__main__.py")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.Write([]byte("import sys\r\nfrom " + name + " import main\r\nif __name__ == '__main__':\r\n    sys.exit(main())\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if isWeChatLauncher(p) != (name == "wechat_cli.cli") {
+			t.Fatalf("wrong classification of %s", name)
+		}
+	}
+	if isWeChatCLIParent(-1) {
+		t.Fatal("an unrelated process was classified as a CLI parent")
+	}
+}
 
 func (input *confirmationInput) Read([]byte) (int, error) {
 	input.reads++
