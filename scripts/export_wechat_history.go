@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha1"
@@ -26,6 +27,7 @@ import (
 	gopsprocess "github.com/shirou/gopsutil/v4/process"
 	"github.com/sjzar/chatlog/internal/wechat"
 	"github.com/sjzar/chatlog/internal/wechat/decrypt"
+	"github.com/sjzar/chatlog/internal/wechat/decrypt/common"
 	_ "modernc.org/sqlite"
 )
 
@@ -1484,7 +1486,7 @@ func prepare(stage, configPath, backupKey string, baseline baselineIndex, option
 				databaseAccount.DataKey = backupKey
 			}
 
-			decryptErr := prepareDatabase(source, destination, databaseAccount)
+			decryptErr := preparePinnedDatabase(source, destination, databaseAccount, sourceHash)
 			if decryptErr == nil && options.VerifySQLite && !isBackupArchive(filepath.Base(source)) {
 				if integrityErr := verifySQLiteIntegrity(destination); integrityErr != nil {
 					decryptErr = fmt.Errorf("verify staged SQLite integrity: %w", integrityErr)
@@ -1830,6 +1832,52 @@ func probeAllWeChatClients() ([]runningWeChatClient, error) {
 	return probeRunningWeChatClientsWith(true)
 }
 
+// Windows console_scripts launchers stay alive while Python runs. The
+// "wechat" entry point therefore has the same case-insensitive process name
+// as the desktop client. Require both ancestry and the embedded Python entry
+// point. Other processes (including other copies of the CLI) still block.
+func isWeChatCLIParent(pid int32) bool {
+	parent := int32(os.Getpid())
+	for depth := 0; depth < 16 && parent > 0; depth++ {
+		process, err := gopsprocess.NewProcess(parent)
+		if err != nil {
+			return false
+		}
+		if parent == pid {
+			path, err := process.Exe()
+			return err == nil && isWeChatLauncher(path)
+		}
+		parent, err = process.Ppid()
+		if err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+func isWeChatLauncher(path string) bool {
+	if !strings.EqualFold(filepath.Base(path), "wechat.exe") {
+		return false
+	}
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer archive.Close()
+	script, err := archive.Open("__main__.py")
+	if err != nil {
+		return false
+	}
+	defer script.Close()
+	data, err := io.ReadAll(io.LimitReader(script, 8193))
+	if err != nil || len(data) > 8192 {
+		return false
+	}
+	lines := "\n" + strings.ReplaceAll(string(data), "\r\n", "\n") + "\n"
+	return strings.Contains(lines, "\nfrom wechat_cli.cli import main\n") &&
+		strings.Contains(lines, "\n    sys.exit(main())\n")
+}
+
 func probeRunningWeChatClientsWith(includeWeixinHelpers bool) ([]runningWeChatClient, error) {
 	processes, err := gopsprocess.Processes()
 	if err != nil {
@@ -1846,6 +1894,9 @@ func probeRunningWeChatClientsWith(includeWeixinHelpers bool) ([]runningWeChatCl
 			name = name[:len(name)-len(".exe")]
 		}
 		if !strings.EqualFold(name, "WeChat") && !strings.EqualFold(name, "Weixin") {
+			continue
+		}
+		if strings.EqualFold(name, "WeChat") && isWeChatCLIParent(process.Pid) {
 			continue
 		}
 		if strings.EqualFold(name, "Weixin") && !includeWeixinHelpers {
@@ -2268,12 +2319,16 @@ func writeFingerprintHeader(destination io.Writer, label string, state stableFil
 	fmt.Fprintf(destination, "%d:%s:%t:%d:", len(label), label, state.Exists, state.Size)
 }
 
-func hashExpectedFile(destination io.Writer, label, path string, expected stableFileState, expectedInfo os.FileInfo) error {
+func hashExpectedFile(destination io.Writer, label, path string, expected stableFileState, expectedInfo os.FileInfo, copyPath string) error {
 	writeFingerprintHeader(destination, label, expected)
 	if !expected.Exists {
 		return nil
 	}
 	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		// Observed by Lstat in this attempt, then removed during rotation.
+		return errInputChanged
+	}
 	if err != nil {
 		return err
 	}
@@ -2286,8 +2341,25 @@ func hashExpectedFile(destination io.Writer, label, path string, expected stable
 	if openedState != expected || !os.SameFile(opened, expectedInfo) {
 		return errInputChanged
 	}
-	if _, err := io.Copy(destination, file); err != nil {
+	// Hash the exact bytes that will be replayed, excluding the fingerprint
+	// framing from the private copies. Never reopen a live database to replay.
+	var copyFile *os.File
+	if copyPath != "" {
+		copyFile, err = os.OpenFile(copyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		destination = io.MultiWriter(destination, copyFile)
+	}
+	n, err := io.Copy(destination, file)
+	if copyFile != nil {
+		err = errors.Join(err, copyFile.Close())
+	}
+	if err != nil {
 		return err
+	}
+	if n != expected.Size {
+		return errInputChanged
 	}
 	openedAfter, err := file.Stat()
 	if err != nil {
@@ -2310,7 +2382,7 @@ func hashExpectedFile(destination io.Writer, label, path string, expected stable
 func hashDatabaseSource(path string) (string, error) {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		digest, err := hashDatabaseSourceOnce(path)
+		digest, err := hashDatabaseSourceOnce(path, "")
 		if err == nil {
 			return digest, nil
 		}
@@ -2323,7 +2395,11 @@ func hashDatabaseSource(path string) (string, error) {
 	return "", lastErr
 }
 
-func hashDatabaseSourceOnce(path string) (string, error) {
+func hashDatabaseSourceOnce(path, copyPath string) (string, error) {
+	walCopy := ""
+	if copyPath != "" {
+		walCopy = copyPath + "-wal"
+	}
 	mainState, mainInfo, err := stableFileStateOf(path, false)
 	if err != nil {
 		return "", err
@@ -2336,13 +2412,16 @@ func hashDatabaseSourceOnce(path string) (string, error) {
 	walState, walInfo = normalizeEmptyOptionalFile(walState, walInfo)
 	digest := sha256.New()
 	io.WriteString(digest, "wechat-database-source-v1\x00")
-	if err := hashExpectedFile(digest, "main", path, mainState, mainInfo); err != nil {
+	if err := hashExpectedFile(digest, "main", path, mainState, mainInfo, copyPath); err != nil {
 		return "", err
 	}
-	if err := hashExpectedFile(digest, "wal", walPath, walState, walInfo); err != nil {
+	if err := hashExpectedFile(digest, "wal", walPath, walState, walInfo, walCopy); err != nil {
 		return "", err
 	}
 	afterMain, afterMainInfo, err := stableFileStateOf(path, false)
+	if os.IsNotExist(err) {
+		return "", errInputChanged
+	}
 	if err != nil {
 		return "", err
 	}
@@ -2486,7 +2565,7 @@ func hashBackupAuxiliaryOnce(directory string) (string, error) {
 	for _, entry := range inventory {
 		fmt.Fprintf(digest, "%d:%s:%d:%s:%d:%d:", len(entry.Name), entry.Name, len(entry.Kind), entry.Kind, entry.State.Size, entry.State.Modified)
 		if entry.Kind == "text" {
-			if err := hashExpectedFile(digest, "text-content", entry.Path, entry.State, entry.FileInfo); err != nil {
+			if err := hashExpectedFile(digest, "text-content", entry.Path, entry.State, entry.FileInfo, ""); err != nil {
 				return "", err
 			}
 		}
@@ -2910,27 +2989,89 @@ func sqliteWALChecksum(data []byte, bigEndian bool, first, second uint32) (uint3
 	return first, second, nil
 }
 
-// materializeEncryptedWALSnapshot creates a standalone encrypted database image
-// by applying only complete, checksum-verified WAL transactions. SQLCipher-style
-// WAL page payloads remain encrypted database pages, so the ordinary decryptor
-// can process the resulting image without modifying the source database.
-func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, pageSize int64) (returnErr error) {
-	if pageSize <= 0 || pageSize > int64(^uint32(0)) {
-		return fmt.Errorf("unsupported encrypted database page size %d", pageSize)
+// The optional SQLite wal-index mirrors the last committed frame, not the
+// physical length of a recycled WAL. Only read its two headers, never open
+// the live source in SQLite (even a read-only connection can create sidecars).
+func readWALIndex(path string) ([]byte, error) {
+	state, info, err := stableFileStateOf(path, true)
+	if err != nil || state.Size == 0 {
+		return nil, err
 	}
-	mainFile, err := os.Open(mainPath)
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, errInputChanged
+	}
 	if err != nil {
-		return fmt.Errorf("open encrypted database for WAL snapshot: %w", err)
+		return nil, err
 	}
-	defer mainFile.Close()
-	mainInfo, err := mainFile.Stat()
+	defer f.Close()
+	opened, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("inspect encrypted database for WAL snapshot: %w", err)
+		return nil, err
 	}
-	if !mainInfo.Mode().IsRegular() || mainInfo.Size() <= 0 || mainInfo.Size()%pageSize != 0 {
-		return fmt.Errorf("encrypted database is not a regular positive multiple of its %d-byte page size", pageSize)
+	if !os.SameFile(opened, info) {
+		return nil, errInputChanged
 	}
+	var headers [96]byte
+	if _, err := io.ReadFull(f, headers[:]); err != nil {
+		return nil, fmt.Errorf("incomplete WAL index header: %w", err)
+	}
+	if headers == [96]byte{} {
+		return nil, nil
+	}
+	if !bytes.Equal(headers[:48], headers[48:]) {
+		return nil, fmt.Errorf("WAL index headers changed: %w", errInputChanged)
+	}
+	return headers[:48], nil
+}
 
+type walCommit struct {
+	frame, pages, first, second uint32
+}
+
+// The wal-index is in native byte order except for the byte-for-byte salts.
+// It corroborates a full WAL scan and can never shorten it.
+func verifyWALIndex(index, header []byte, commit walCommit) error {
+	if index == nil {
+		return nil
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if binary.BigEndian.Uint32(index[:4]) == sqliteWALFormatVersion {
+		order = binary.BigEndian
+	}
+	a, b, err := sqliteWALChecksum(index[:40], order == binary.BigEndian, 0, 0)
+	if err != nil || order.Uint32(index[:4]) != sqliteWALFormatVersion || index[12] != 1 ||
+		order.Uint32(index[40:44]) != a || order.Uint32(index[44:48]) != b {
+		return fmt.Errorf("WAL index header format or checksum is invalid")
+	}
+	if order.Uint32(index[16:20]) != commit.frame {
+		return fmt.Errorf("WAL index generation disagrees with last committed frame %d", commit.frame)
+	}
+	if header != nil {
+		size := binary.BigEndian.Uint32(header[8:12])
+		if size == 65536 {
+			size = 1
+		}
+		if !bytes.Equal(index[32:40], header[16:24]) || index[13] != header[3]&1 ||
+			order.Uint16(index[14:16]) != uint16(size) {
+			return fmt.Errorf("WAL index generation does not match WAL header")
+		}
+	}
+	if commit.frame != 0 && (order.Uint32(index[20:24]) != commit.pages ||
+		order.Uint32(index[24:28]) != commit.first || order.Uint32(index[28:32]) != commit.second) {
+		return fmt.Errorf("WAL index commit checksum is invalid at frame %d", commit.frame)
+	}
+	return nil
+}
+
+// Apply complete transactions only to the private copy. A WAL reset can leave
+// several runs of checkpointed frames after the current generation. See
+// https://www.sqlite.org/fileformat.html#wal_reset and /walformat.html.
+func applyWALSnapshot(output *os.File, walPath string, pageSize int64, index []byte) error {
+	var mainPrefix [common.SaltSize]byte
+	if _, err := output.ReadAt(mainPrefix[:], 0); err != nil {
+		return err
+	}
 	walFile, err := os.Open(walPath)
 	if err != nil {
 		return fmt.Errorf("open encrypted database WAL: %w", err)
@@ -2950,30 +3091,6 @@ func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, page
 	frameBytes := walInfo.Size() - sqliteWALHeaderSize
 	if frameBytes%frameSize != 0 {
 		return fmt.Errorf("encrypted database WAL size %d does not contain complete %d-byte frames", walInfo.Size(), frameSize)
-	}
-
-	_ = os.Remove(destination)
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("create encrypted WAL snapshot: %w", err)
-	}
-	closed := false
-	succeeded := false
-	defer func() {
-		if !closed {
-			if closeErr := output.Close(); returnErr == nil && closeErr != nil {
-				returnErr = closeErr
-			}
-		}
-		if !succeeded || returnErr != nil {
-			_ = os.Remove(destination)
-		}
-	}()
-	if _, err := io.CopyN(output, mainFile, mainInfo.Size()); err != nil {
-		return fmt.Errorf("copy encrypted database for WAL snapshot: %w", err)
-	}
-	if after, err := mainFile.Stat(); err != nil || after.Size() != mainInfo.Size() || after.ModTime() != mainInfo.ModTime() {
-		return fmt.Errorf("encrypted database changed while its WAL snapshot was being copied")
 	}
 
 	header := make([]byte, sqliteWALHeaderSize)
@@ -3004,11 +3121,16 @@ func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, page
 	}
 	saltFirst := binary.BigEndian.Uint32(header[16:20])
 	saltSecond := binary.BigEndian.Uint32(header[20:24])
+	var commit walCommit
+	var olderBy uint32
 
 	frameHeader := make([]byte, sqliteWALFrameHeaderSize)
 	page := make([]byte, int(pageSize))
 	pending := make(map[uint32][]byte)
 	frameCount := frameBytes / frameSize
+	if frameCount > int64(^uint32(0)) {
+		return fmt.Errorf("WAL has too many frames")
+	}
 	for frameIndex := int64(0); frameIndex < frameCount; frameIndex++ {
 		if _, err := io.ReadFull(walFile, frameHeader); err != nil {
 			return fmt.Errorf("read encrypted database WAL frame %d header: %w", frameIndex+1, err)
@@ -3020,9 +3142,6 @@ func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, page
 		if pageNumber == 0 {
 			return fmt.Errorf("encrypted database WAL frame %d has page number zero", frameIndex+1)
 		}
-		if binary.BigEndian.Uint32(frameHeader[8:12]) != saltFirst || binary.BigEndian.Uint32(frameHeader[12:16]) != saltSecond {
-			return fmt.Errorf("encrypted database WAL frame %d has mismatched salts", frameIndex+1)
-		}
 		checksumFirst, checksumSecond, err = sqliteWALChecksum(frameHeader[:8], bigEndianChecksum, checksumFirst, checksumSecond)
 		if err != nil {
 			return err
@@ -3031,8 +3150,30 @@ func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, page
 		if err != nil {
 			return err
 		}
-		if checksumFirst != binary.BigEndian.Uint32(frameHeader[16:20]) || checksumSecond != binary.BigEndian.Uint32(frameHeader[20:24]) {
+		frameFirst, frameSecond := binary.BigEndian.Uint32(frameHeader[16:20]), binary.BigEndian.Uint32(frameHeader[20:24])
+		continues := checksumFirst == frameFirst && checksumSecond == frameSecond
+		first, second := binary.BigEndian.Uint32(frameHeader[8:12]), binary.BigEndian.Uint32(frameHeader[12:16])
+		if first != saltFirst || second != saltSecond {
+			// Salt-1 increments modulo 2^32, salt-2 is randomized on reset.
+			// Require positive proof of the boundary. A salt-only mutation
+			// still continues the checksum chain (which excludes both salts).
+			age := binary.BigEndian.Uint32(header[16:20]) - first
+			if index == nil || commit.frame == 0 || len(pending) != 0 ||
+				age <= olderBy || age >= 1<<31 || second == saltSecond || continues {
+				return fmt.Errorf("encrypted database WAL frame %d has mismatched salts (unverified generation)", frameIndex+1)
+			}
+			olderBy, saltFirst, saltSecond = age, first, second
+			// The predecessor was overwritten. Check the rest of this run
+			// against its own stored checksum, without applying any old pages.
+			checksumFirst, checksumSecond = frameFirst, frameSecond
+		} else if !continues {
 			return fmt.Errorf("encrypted database WAL frame %d checksum is invalid", frameIndex+1)
+		}
+		if olderBy != 0 {
+			continue
+		}
+		if pageNumber == 1 && !bytes.Equal(page[:common.SaltSize], mainPrefix[:]) {
+			return fmt.Errorf("WAL frame %d has mismatched database generation", frameIndex+1)
 		}
 		pending[pageNumber] = append([]byte(nil), page...)
 
@@ -3052,115 +3193,138 @@ func materializeEncryptedWALSnapshot(mainPath, walPath, destination string, page
 		if err := output.Truncate(int64(databasePages) * pageSize); err != nil {
 			return fmt.Errorf("apply encrypted database WAL commit size: %w", err)
 		}
+		commit = walCommit{uint32(frameIndex + 1), databasePages, checksumFirst, checksumSecond}
 		clear(pending)
 	}
-	if after, err := walFile.Stat(); err != nil || after.Size() != walInfo.Size() || after.ModTime() != walInfo.ModTime() {
-		return fmt.Errorf("encrypted database WAL changed while its snapshot was being materialized")
-	}
-	if err := output.Sync(); err != nil {
-		return fmt.Errorf("flush encrypted WAL snapshot: %w", err)
-	}
-	if err := output.Close(); err != nil {
-		closed = true
-		return fmt.Errorf("close encrypted WAL snapshot: %w", err)
-	}
-	closed = true
-	succeeded = true
-	return nil
+	return verifyWALIndex(index, header, commit)
 }
 
+// Pin the pair before staging. A retry may recapture the same source after
+// transient interference, but may never advance just one member of the pair.
 func prepareDatabase(source, destination string, account candidate) error {
+	expected, err := hashDatabaseSource(source)
+	if err != nil {
+		return err
+	}
+	return preparePinnedDatabase(source, destination, account, expected)
+}
+
+func preparePinnedDatabase(source, destination string, account candidate, expected string) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
-	}
-	if hasSQLiteHeader(source) {
-		return snapshotSQLite(source, destination)
 	}
 	if isBackupArchive(filepath.Base(source)) {
 		return copyFileBytes(source, destination)
 	}
+	return retrySnapshot(filepath.Base(source), func() error {
+		dir, err := os.MkdirTemp(filepath.Dir(destination), ".snapshot-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		private := filepath.Join(dir, "main.db")
+		before, err := readWALIndex(source + "-shm")
+		if err != nil {
+			return err
+		}
+		actual, err := hashDatabaseSourceOnce(source, private)
+		if err != nil {
+			return err
+		}
+		after, err := readWALIndex(source + "-shm")
+		if err != nil {
+			return err
+		}
+		if expected != actual || !bytes.Equal(before, after) {
+			return fmt.Errorf("database or WAL generation changed: %w", errInputChanged)
+		}
+		return preparePrivateDatabase(private, destination, account, before)
+	})
+}
 
-	decryptor, err := decrypt.NewDecryptor(account.Platform, account.Version)
+func retrySnapshot(name string, capture func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := capture()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errInputChanged) {
+			return fmt.Errorf("snapshot %s: %w", name, err)
+		}
+		if attempt == 3 {
+			return fmt.Errorf("snapshot %s after %d attempts: %w", name, attempt, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func preparePrivateDatabase(private, destination string, account candidate, index []byte) error {
+	plain := hasSQLiteHeader(private)
+	var decryptor decrypt.Decryptor
+	var pageSize int64
+	var err error
+	if plain {
+		file, err := os.Open(private)
+		if err != nil {
+			return err
+		}
+		var size [2]byte
+		_, err = file.ReadAt(size[:], 16)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		pageSize = int64(binary.BigEndian.Uint16(size[:]))
+		if pageSize == 1 {
+			pageSize = 65536
+		}
+	} else {
+		decryptor, err = decrypt.NewDecryptor(account.Platform, account.Version)
+		if err != nil {
+			return err
+		}
+		pageSize = int64(decryptor.GetPageSize())
+	}
+	info, err := os.Stat(private)
 	if err != nil {
 		return err
 	}
-	sourceInfo, err := os.Stat(source)
+	if pageSize < 512 || pageSize > 65536 || pageSize&(pageSize-1) != 0 || info.Size() == 0 || info.Size()%pageSize != 0 {
+		return fmt.Errorf("database size %d is not a positive multiple of its %d-byte page size", info.Size(), pageSize)
+	}
+	wal, err := optionalFileSignatureOf(private + "-wal")
 	if err != nil {
-		return fmt.Errorf("inspect encrypted database: %w", err)
+		return err
 	}
-	pageSize := int64(decryptor.GetPageSize())
-	if pageSize <= 0 || sourceInfo.Size() == 0 || sourceInfo.Size()%pageSize != 0 {
-		return fmt.Errorf("encrypted database size %d is not a positive multiple of its %d-byte page size", sourceInfo.Size(), pageSize)
+	if wal.Exists {
+		file, err := os.OpenFile(private, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		err = applyWALSnapshot(file, private+"-wal", pageSize, index)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return fmt.Errorf("materialize database WAL: %w", err)
+		}
+	} else if err := verifyWALIndex(index, nil, walCommit{}); err != nil {
+		return err
 	}
-	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		beforeWAL, walErr := optionalFileSignatureOf(source + "-wal")
-		if walErr != nil {
-			return fmt.Errorf("inspect encrypted database WAL: %w", walErr)
-		}
-		before, statErr := fileSignatureOf(source)
-		if statErr != nil {
-			return statErr
-		}
-		decryptSource := source
-		encryptedSnapshot := destination + ".encrypted.tmp"
-		_ = os.Remove(encryptedSnapshot)
-		if beforeWAL.Exists && beforeWAL.Size > 0 {
-			if snapshotErr := materializeEncryptedWALSnapshot(source, source+"-wal", encryptedSnapshot, pageSize); snapshotErr != nil {
-				lastErr = fmt.Errorf("materialize encrypted database WAL: %w", snapshotErr)
-				_ = os.Remove(encryptedSnapshot)
-				if attempt < 3 {
-					time.Sleep(200 * time.Millisecond)
-					continue
-				}
-				break
-			}
-			decryptSource = encryptedSnapshot
-		}
-		temporary := destination + ".tmp"
-		_ = os.Remove(temporary)
-		output, createErr := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if createErr != nil {
-			_ = os.Remove(encryptedSnapshot)
-			return fmt.Errorf("create decrypted database: %w", createErr)
-		}
-		decryptErr := decryptor.Decrypt(context.Background(), decryptSource, account.DataKey, output)
-		closeErr := output.Close()
-		_ = os.Remove(encryptedSnapshot)
-		if decryptErr == nil && closeErr != nil {
-			decryptErr = closeErr
-		}
-		after, afterErr := fileSignatureOf(source)
-		if decryptErr == nil && afterErr != nil {
-			decryptErr = afterErr
-		}
-		afterWAL, afterWALErr := optionalFileSignatureOf(source + "-wal")
-		if decryptErr == nil && afterWALErr != nil {
-			decryptErr = fmt.Errorf("inspect encrypted database WAL after decryption: %w", afterWALErr)
-		}
-		if decryptErr == nil && before != after {
-			decryptErr = fmt.Errorf("source database changed while it was being decrypted")
-		}
-		if decryptErr == nil && beforeWAL != afterWAL {
-			decryptErr = fmt.Errorf("encrypted database WAL changed while it was being decrypted; close WeChat cleanly and rerun the export")
-		}
-		if decryptErr == nil && !hasSQLiteHeader(temporary) {
-			decryptErr = fmt.Errorf("decrypted output does not have a SQLite header")
-		}
-		if decryptErr == nil {
-			if err := replaceFile(temporary, destination); err != nil {
-				_ = os.Remove(temporary)
-				return fmt.Errorf("publish decrypted database: %w", err)
-			}
-			return nil
-		}
-		lastErr = decryptErr
-		_ = os.Remove(temporary)
-		if attempt < 3 {
-			time.Sleep(200 * time.Millisecond)
-		}
+	// SQLite only sees a private, fully materialized image.
+	if plain {
+		return snapshotSQLite(private, destination)
 	}
-	return fmt.Errorf("decrypt %s after 3 attempts: %w", filepath.Base(source), lastErr)
+	temporary := private + ".out"
+	output, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	err = decryptor.Decrypt(context.Background(), private, account.DataKey, output)
+	if err = errors.Join(err, output.Close()); err != nil {
+		return err
+	}
+	if !hasSQLiteHeader(temporary) {
+		return fmt.Errorf("decrypted output does not have a SQLite header")
+	}
+	return replaceFile(temporary, destination)
 }
 
 func validDataKey(account candidate, databasePath string) bool {
@@ -3184,23 +3348,10 @@ func validDataKey(account candidate, databasePath string) bool {
 	return decryptor.Validate(page, key)
 }
 
-type fileSignature struct {
-	Size       int64
-	ModifiedAt int64
-}
-
 type optionalFileSignature struct {
 	Exists     bool
 	Size       int64
 	ModifiedAt int64
-}
-
-func fileSignatureOf(path string) (fileSignature, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fileSignature{}, err
-	}
-	return fileSignature{Size: info.Size(), ModifiedAt: info.ModTime().UnixNano()}, nil
 }
 
 func optionalFileSignatureOf(path string) (optionalFileSignature, error) {
@@ -3264,7 +3415,7 @@ func copyFileBytes(source, destination string) error {
 func snapshotSQLite(source, destination string) error {
 	temporary := destination + ".tmp"
 	_ = os.Remove(temporary)
-	dsn := "file:" + filepath.ToSlash(source) + "?mode=ro"
+	dsn := "file:" + filepath.ToSlash(source) + "?mode=ro&immutable=1"
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("open plaintext SQLite database: %w", err)

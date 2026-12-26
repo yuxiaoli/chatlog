@@ -1277,6 +1277,275 @@ func TestMergeBackupKeyJSONPreservesConfigAndIsIdempotent(t *testing.T) {
 	}
 }
 
+// Construct the two wal-index headers independently, in Windows native order.
+func walIndexFixture(t *testing.T, wal []byte) []byte {
+	t.Helper()
+	size := testWALFrameHeaderSize + testWechatPageSize
+	count := (len(wal) - testWALHeaderSize) / size
+	last := wal[len(wal)-size:]
+	header := make([]byte, 48)
+	le, be := binary.LittleEndian, binary.BigEndian
+	le.PutUint32(header, 3007000)
+	header[12], header[13] = 1, wal[3]&1
+	le.PutUint16(header[14:], testWechatPageSize)
+	le.PutUint32(header[16:], uint32(count))
+	le.PutUint32(header[20:], be.Uint32(last[4:]))
+	le.PutUint32(header[24:], be.Uint32(last[16:]))
+	le.PutUint32(header[28:], be.Uint32(last[20:]))
+	copy(header[32:], wal[16:24])
+	return sealWALIndex(t, header)
+}
+
+func sealWALIndex(t *testing.T, header []byte) []byte {
+	t.Helper()
+	a, b := testWALChecksum(t, binary.LittleEndian, header[:40], 0, 0)
+	binary.LittleEndian.PutUint32(header[40:], a)
+	binary.LittleEndian.PutUint32(header[44:], b)
+	return append(header[:48:48], header[:48]...)
+}
+
+func oldWALRun(t *testing.T, wal []byte, age uint32) []byte {
+	t.Helper()
+	size := testWALFrameHeaderSize + testWechatPageSize
+	// An old page would fail authentication if it ever reached the decryptor.
+	run := bytes.Repeat(wal[len(wal)-size:], 2)
+	for i := 0; i < len(run); i += size {
+		h := run[i:]
+		binary.BigEndian.PutUint32(h[8:], binary.BigEndian.Uint32(wal[16:])-age)
+		binary.BigEndian.PutUint32(h[12:], binary.BigEndian.Uint32(wal[20:])^age)
+		h[100] ^= byte(age)
+	}
+	// The preceding pages of this older checksum chain were overwritten.
+	return rechecksumTestWAL(t, append(bytes.Clone(wal[:32]), run...))[32:]
+}
+
+func readFixtureFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func writeFixtureFile(t *testing.T, path string, b []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecycledEncryptedWALRequiresExactCommitBoundary(t *testing.T) {
+	root := t.TempDir()
+	fixture := createEncryptedWALFixture(t, root)
+	c := candidate{Platform: "windows", Version: 3, DataKey: fixture.keyHex}
+	main := readFixtureFile(t, fixture.source)
+	wal := readFixtureFile(t, fixture.source+"-wal")
+	index := walIndexFixture(t, wal)
+	old := oldWALRun(t, wal, 1)
+	mixed := bytes.Join([][]byte{wal, old, oldWALRun(t, wal, 4)}, nil)
+	source := filepath.Join(root, "pair.db")
+	writeFixtureFile(t, source, main)
+	writeFixtureFile(t, source+"-wal", mixed)
+	writeFixtureFile(t, source+"-shm", index)
+	// Require byte-for-byte equivalence to the verified current prefix,
+	// including its WAL-only row, on every run.
+	clean := filepath.Join(root, "clean.db")
+	if err := prepareDatabase(fixture.source, clean, c); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		dest := filepath.Join(root, fmt.Sprintf("standalone-%d.db", i))
+		if err := prepareDatabase(source, dest, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifySQLiteIntegrity(dest); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(readFixtureFile(t, dest), readFixtureFile(t, clean)) {
+			t.Fatal("current transactions lost or previous transactions applied")
+		}
+	}
+	for suffix, want := range map[string][]byte{"": main, "-wal": mixed, "-shm": index} {
+		if !bytes.Equal(readFixtureFile(t, source+suffix), want) {
+			t.Fatalf("modified source %q", suffix)
+		}
+	}
+
+	mutate := func(b []byte, offset int) []byte { m := bytes.Clone(b); m[offset] ^= 1; return m }
+	changedIndex := func(offset int) []byte { return sealWALIndex(t, mutate(index, offset)) }
+	// Frame checksums exclude the salt fields. A frame that still continues
+	// the current chain must never be accepted as a reset.
+	saltOnly := rechecksumTestWAL(t, append(bytes.Clone(wal), wal[32:]...))
+	copy(saltOnly[len(wal)+8:], old[8:16])
+	foreign := bytes.Clone(wal)
+	binary.BigEndian.PutUint32(foreign[32:], 1)
+	foreign[32+24] ^= 1
+	foreign = rechecksumTestWAL(t, foreign)
+	for _, tc := range []struct {
+		name   string
+		w, shm []byte
+		reason string
+	}{
+		{"no index proof", mixed, nil, "salts"},
+		{"mismatched first frame", mutate(wal, 40), index, "salts"},
+		{"salt-only damage", saltOnly, index, "salts"},
+		{"current generation reappears", append(bytes.Clone(mixed), wal[32:]...), index, "salts"},
+		{"out of order generations", append(bytes.Clone(mixed), old...), index, "salts"},
+		{"old run checksum", mutate(mixed, len(mixed)-1), index, "checksum"},
+		{"active checksum", mutate(mixed, len(wal)-1), index, "checksum"},
+		{"truncated header", wal[:31], index, "shorter"},
+		{"incomplete tail", mixed[:len(mixed)-1], index, "complete"},
+		{"missing entire commit", wal[:32], index, "committed frame"},
+		{"missing WAL", nil, index, "committed frame"},
+		{"invalid wal-index checksum", mixed, append(mutate(index[:48], 40), mutate(index[:48], 40)...), "checksum"},
+		{"incomplete wal-index", mixed, index[:48], "incomplete"},
+		{"wrong generation", mixed, changedIndex(32), "generation"},
+		{"index ahead", mixed, changedIndex(17), "committed frame"},
+		{"index behind", mixed, changedIndex(16), "committed frame"},
+		{"wrong final checksum", mixed, changedIndex(24), "checksum"},
+		{"foreign first page", foreign, nil, "database generation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dest := filepath.Join(dir, "input.db"), filepath.Join(dir, "out.db")
+			writeFixtureFile(t, src, main)
+			if tc.w != nil {
+				writeFixtureFile(t, src+"-wal", tc.w)
+			}
+			if tc.shm != nil {
+				writeFixtureFile(t, src+"-shm", tc.shm)
+			}
+			err := prepareDatabase(src, dest, c)
+			if err == nil || !strings.Contains(err.Error(), tc.reason) || strings.Contains(err.Error(), "3 attempts") {
+				t.Fatalf("expected permanent %q error, got %v", tc.reason, err)
+			}
+			assertNoDatabaseOutput(t, dest)
+			if dirs, err := filepath.Glob(filepath.Join(dir, ".snapshot-*")); err != nil || len(dirs) != 0 {
+				t.Fatal("private copy leaked")
+			}
+		})
+	}
+}
+
+func TestSQLiteRestartPreservesAllCommittedRows(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "live.db")
+	db, err := sql.Open("sqlite", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+		"CREATE TABLE t(n INTEGER PRIMARY KEY)", "INSERT INTO t VALUES(1)",
+		"INSERT INTO t VALUES(2)", "INSERT INTO t VALUES(3)",
+		"PRAGMA wal_checkpoint(RESTART)", "INSERT INTO t VALUES(4)", "INSERT INTO t VALUES(5)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wal := readFixtureFile(t, source+"-wal")
+	index := readFixtureFile(t, source+"-shm")
+	mx := int(binary.LittleEndian.Uint32(index[16:]))
+	frameSize := 24 + int(binary.BigEndian.Uint32(wal[8:]))
+	if mx < 2 || len(wal) <= 32+mx*frameSize {
+		t.Fatal("fixture did not recycle the WAL")
+	}
+	// Copy fixture bytes into a closed-source directory to avoid testing
+	// SQLite's locking protocol while its own connection remains live.
+	stopped := filepath.Join(dir, "stopped.db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		writeFixtureFile(t, stopped+suffix, readFixtureFile(t, source+suffix))
+	}
+	dest := filepath.Join(dir, "out.db")
+	if err := prepareDatabase(stopped, dest, candidate{}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dest)+"?mode=ro&immutable=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var count, total int
+	if err := snapshot.QueryRow("SELECT count(*),sum(n) FROM t").Scan(&count, &total); err != nil || count != 5 || total != 15 {
+		t.Fatalf("missing committed data: count=%d sum=%d err=%v", count, total, err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if !bytes.Equal(readFixtureFile(t, stopped+suffix), readFixtureFile(t, source+suffix)) {
+			t.Fatalf("source changed: %q", suffix)
+		}
+	}
+}
+
+func TestSnapshotRetryPinsTheOriginalPair(t *testing.T) {
+	attempts := 0
+	err := retrySnapshot("input.db", func() error {
+		attempts++
+		if attempts == 1 {
+			return fmt.Errorf("transient change: %w", errInputChanged)
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("transient error not retried: %d %v", attempts, err)
+	}
+	root := t.TempDir()
+	fixture := createEncryptedWALFixture(t, root)
+	expected, err := hashDatabaseSource(fixture.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fixture.source + "-wal"
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := readFixtureFile(t, path)
+	other[16] ^= 1
+	writeFixtureFile(t, path, other)
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, "output.db")
+	err = preparePinnedDatabase(fixture.source, dest, candidate{Platform: "windows", Version: 3, DataKey: fixture.keyHex}, expected)
+	if err == nil || !strings.Contains(err.Error(), "after 3 attempts") || !strings.Contains(err.Error(), "generation changed") {
+		t.Fatalf("expected bounded retry failure, got %v", err)
+	}
+	assertNoDatabaseOutput(t, dest)
+}
+
+func TestPowerShellWALFailureNeverPublishesFullBackup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("PowerShell integration")
+	}
+	if clients, err := probeAllWeChatClients(); err != nil || len(clients) != 0 {
+		t.Skip("WeChat may be running")
+	}
+	ps, script := backupPowerShellTestPaths(t)
+	root := t.TempDir()
+	data := filepath.Join(root, "fixture")
+	fixture := createEncryptedWALFixture(t, filepath.Join(data, "Msg"))
+	wal := readFixtureFile(t, fixture.source+"-wal")
+	writeFixtureFile(t, fixture.source+"-wal", wal[:len(wal)-1])
+	config, err := json.Marshal(storedConfig{History: []storedAccount{{Account: "failure-fixture", Platform: "windows", Version: 3, DataDir: data, DataKey: fixture.keyHex}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath, target := filepath.Join(root, "fixture.json"), filepath.Join(root, "unpublished")
+	writeFixtureFile(t, configPath, config)
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-File", script, "-OutputPath", target, "-ConfigPath", configPath, "-ExistingKeysOnly", "-IncludeBackup")
+	output, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte("does not contain complete")) || !bytes.Contains(output, []byte("no backup was published")) {
+		t.Fatalf("expected strict WAL failure, exit error %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("failure published a backup directory")
+	}
+}
+
 func TestPrepareDatabaseIncorporatesCommittedEncryptedWALLosslessly(t *testing.T) {
 	directory := t.TempDir()
 	fixture := createEncryptedWALFixture(t, directory)
